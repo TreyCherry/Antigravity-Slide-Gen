@@ -1,0 +1,16 @@
+# Build artifacts
+/target/
+
+# Vendored upstream C++ dependency (see VENDOR_SETUP.md)
+/vendor/
+
+# Runtime generated files & folders
+/models/
+/history/
+/prompts.txt
+/*.log
+/test.png
+
+# Packaged binaries
+/*.zip
+/*.exe
