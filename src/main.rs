@@ -3,7 +3,8 @@
 mod generator;
 mod prompts;
 mod puzzle;
-mod sd_ffi;
+mod qwen3;
+mod unified_ldm;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -521,20 +522,22 @@ impl eframe::App for GenSlideApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let verbose = std::env::var("GENSLIDE_VERBOSE").is_ok();
-    sd_ffi::configure_logging(verbose);
+    let threads = generator::default_cpu_threads();
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
             .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
             .with_resizable(true)
-            .with_title("AI Sliding Puzzle"),
+            .with_title("AI Sliding Puzzle (Unified-LDM)"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "AI Sliding Puzzle",
+        "AI Sliding Puzzle (Unified-LDM)",
         options,
         Box::new(|cc| Ok(Box::new(GenSlideApp::new(cc)))),
     )

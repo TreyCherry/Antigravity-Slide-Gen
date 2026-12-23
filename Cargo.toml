@@ -2,18 +2,27 @@
 name = "genslide"
 version = "0.1.0"
 edition = "2021"
-description = "Self-contained native AI Sliding Puzzle powered by stable-diffusion.cpp and egui"
+description = "Self-contained native AI Sliding Puzzle powered by Unified-LDM (Candle) and egui"
 
 [dependencies]
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 png = "0.18"
 rand = "0.8"
+rand_distr = "0.4"
+rayon = "1.10"
+tokenizers = { version = "1.0.0", default-features = false, features = ["bpe", "convert", "normalizers", "serialize", "regex", "unicode-scripts"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
-[build-dependencies]
-cmake = "0.1"
+[features]
+default = []
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+metal = ["candle-core/metal", "candle-nn/metal"]
+accelerate = ["candle-core/accelerate", "candle-nn/accelerate"]
+mkl = ["candle-core/mkl", "candle-nn/mkl"]
 
 [profile.release]
 lto = "thin"

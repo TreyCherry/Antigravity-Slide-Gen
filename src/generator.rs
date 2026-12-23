@@ -9,27 +9,31 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use image::RgbImage;
 
-use crate::puzzle::BOARD_SIZE;
-use crate::sd_ffi::{captured_log_dump, CancelHandle, GenerateOutcome, SdContext};
+use crate::unified_ldm::{GenerateOutcome, UnifiedPipeline};
 
-pub const SD_MODEL_FILENAME: &str = "sd_turbo-f16-q8_0.gguf";
-pub const TAESD_MODEL_FILENAME: &str = "taesd.safetensors";
+pub const UNIFIED_MODEL_FILENAME: &str = "unified_b_t2i512.safetensors";
+pub const QWEN_SUBDIR: &str = "qwen3-0.6b";
+pub const QWEN_MODEL_FILENAME: &str = "model.safetensors";
+pub const QWEN_TOKENIZER_FILENAME: &str = "tokenizer.json";
 
-pub const SD_MODEL_URL: &str =
-    "https://huggingface.co/Green-Sky/SD-Turbo-GGUF/resolve/main/sd_turbo-f16-q8_0.gguf";
-pub const TAESD_MODEL_URL: &str =
-    "https://huggingface.co/madebyollin/taesd/resolve/main/diffusion_pytorch_model.safetensors";
+pub const UNIFIED_MODEL_URL: &str =
+    "https://huggingface.co/haoyuhsu/Unified-LDM-release/resolve/main/unified_b_t2i512.safetensors";
+pub const QWEN_MODEL_URL: &str =
+    "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/model.safetensors";
+pub const QWEN_TOKENIZER_URL: &str =
+    "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json";
 
-const SD_MODEL_EXPECTED_BYTES: u64 = 2_023_745_376;
-const TAESD_MODEL_EXPECTED_BYTES: u64 = 9_793_292;
+const UNIFIED_MODEL_EXPECTED_BYTES: u64 = 883_079_824;
+const QWEN_MODEL_EXPECTED_BYTES: u64 = 1_503_300_328;
+const QWEN_TOKENIZER_EXPECTED_BYTES: u64 = 11_422_654;
 
-pub const NUM_STEPS: u32 = 2;
-pub const CFG_SCALE: f64 = 1.0;
-pub const SAMPLE_METHOD: &str = "euler_a";
+pub const DEFAULT_NUM_STEPS: u32 = 16;
+pub const DEFAULT_CFG_SCALE: f64 = 6.0;
+pub const SAMPLE_METHOD: &str = "euler (shift=0.25)";
 
-pub fn default_cpu_threads() -> i32 {
+pub fn default_cpu_threads() -> usize {
     if let Ok(val) = std::env::var("GENSLIDE_THREADS") {
-        if let Ok(parsed) = val.parse::<i32>() {
+        if let Ok(parsed) = val.parse::<usize>() {
             if parsed >= 1 {
                 return parsed;
             }
@@ -38,7 +42,23 @@ pub fn default_cpu_threads() -> i32 {
     let cores = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    (cores / 2).max(1) as i32
+    (cores / 2).max(1)
+}
+
+pub fn configured_steps() -> u32 {
+    std::env::var("GENSLIDE_STEPS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_NUM_STEPS)
+}
+
+pub fn configured_cfg_scale() -> f64 {
+    std::env::var("GENSLIDE_CFG")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|&v| v.is_finite() && v >= 0.0)
+        .unwrap_or(DEFAULT_CFG_SCALE)
 }
 
 pub fn slugify(text: &str, max_len: usize) -> String {
@@ -80,41 +100,89 @@ pub fn load_history(history_dir: &Path) -> Vec<PathBuf> {
 
 /// Abstract backend so unit tests can mock inference without downloading weights.
 pub trait InferenceBackend: Send + 'static {
+    fn reset_cancel(&self) {}
+
     fn generate(
         &self,
         prompt: &str,
         on_progress: Box<dyn FnMut(i32, i32, f32) + Send>,
     ) -> Result<GenerateOutcome, String>;
-}
 
-struct SdCppBackend {
-    ctx: SdContext,
-    cancel_handle: CancelHandle,
-}
+    fn ready_label(&self, threads: usize) -> String {
+        format!("Model ready (Unified-LDM, {threads} threads)")
+    }
 
-impl SdCppBackend {
-    fn load(model_path: &Path, taesd_path: &Path, threads: i32) -> Result<Self, String> {
-        let ctx = SdContext::new(model_path, taesd_path, threads)?;
-        let cancel_handle = ctx.cancel_handle();
-        Ok(Self { ctx, cancel_handle })
+    fn steps(&self) -> u32 {
+        DEFAULT_NUM_STEPS
+    }
+
+    fn cfg_scale(&self) -> f64 {
+        DEFAULT_CFG_SCALE
     }
 }
 
-impl InferenceBackend for SdCppBackend {
+struct UnifiedBackend {
+    pipeline: UnifiedPipeline,
+    cancel: Arc<AtomicBool>,
+    device_label: &'static str,
+    steps: u32,
+    cfg_scale: f64,
+}
+
+impl UnifiedBackend {
+    fn load(
+        unified_path: &Path,
+        qwen_model_path: &Path,
+        qwen_tokenizer_path: &Path,
+        steps: u32,
+        cfg_scale: f64,
+    ) -> Result<Self, String> {
+        let (pipeline, device_label) =
+            UnifiedPipeline::load(unified_path, qwen_model_path, qwen_tokenizer_path)?;
+        Ok(Self {
+            pipeline,
+            cancel: Arc::new(AtomicBool::new(false)),
+            device_label,
+            steps,
+            cfg_scale,
+        })
+    }
+}
+
+impl InferenceBackend for UnifiedBackend {
+    fn reset_cancel(&self) {
+        self.cancel.store(false, Ordering::SeqCst);
+    }
+
     fn generate(
         &self,
         prompt: &str,
         mut on_progress: Box<dyn FnMut(i32, i32, f32) + Send>,
     ) -> Result<GenerateOutcome, String> {
-        self.ctx.generate_image(
+        self.pipeline.generate(
             prompt,
-            BOARD_SIZE as u32,
-            BOARD_SIZE as u32,
-            NUM_STEPS,
-            CFG_SCALE,
-            SAMPLE_METHOD,
+            self.steps,
+            self.cfg_scale,
+            None,
+            &self.cancel,
             move |step, steps, elapsed| on_progress(step, steps, elapsed),
         )
+    }
+
+    fn ready_label(&self, threads: usize) -> String {
+        if self.device_label == "CPU" {
+            format!("Model ready (Unified-LDM, CPU, {threads} threads)")
+        } else {
+            format!("Model ready (Unified-LDM, {})", self.device_label)
+        }
+    }
+
+    fn steps(&self) -> u32 {
+        self.steps
+    }
+
+    fn cfg_scale(&self) -> f64 {
+        self.cfg_scale
     }
 }
 
@@ -132,6 +200,7 @@ struct PendingRequest {
 
 struct SharedState {
     status: String,
+    ready_label: String,
     model_loaded: bool,
     is_generating: bool,
     request_id: u64,
@@ -144,72 +213,108 @@ struct SharedState {
 pub struct BackgroundGenerator {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     stop: Arc<AtomicBool>,
-    threads: i32,
     worker: Option<JoinHandle<()>>,
 }
 
 impl BackgroundGenerator {
     pub fn start(models_dir: PathBuf, history_dir: PathBuf) -> Self {
         let threads = default_cpu_threads();
-        let custom_model = std::env::var("GENSLIDE_MODEL_PATH").ok().map(PathBuf::from);
-        let custom_taesd = std::env::var("GENSLIDE_TAESD_PATH").ok().map(PathBuf::from);
-        let model_path = custom_model
+        let steps = configured_steps();
+        let cfg_scale = configured_cfg_scale();
+
+        let custom_unified = std::env::var("GENSLIDE_UNIFIED_PATH")
+            .ok()
+            .map(PathBuf::from);
+        let custom_qwen_dir = std::env::var("GENSLIDE_QWEN_DIR").ok().map(PathBuf::from);
+
+        let unified_path = custom_unified
             .clone()
-            .unwrap_or_else(|| models_dir.join(SD_MODEL_FILENAME));
-        let taesd_path = custom_taesd
+            .unwrap_or_else(|| models_dir.join(UNIFIED_MODEL_FILENAME));
+        let qwen_dir = custom_qwen_dir
             .clone()
-            .unwrap_or_else(|| models_dir.join(TAESD_MODEL_FILENAME));
+            .unwrap_or_else(|| models_dir.join(QWEN_SUBDIR));
+        let qwen_model_path = qwen_dir.join(QWEN_MODEL_FILENAME);
+        let qwen_tokenizer_path = qwen_dir.join(QWEN_TOKENIZER_FILENAME);
 
         Self::start_with_loader(history_dir, threads, move |status_cb, stop_flag| {
             fs::create_dir_all(&models_dir)
                 .map_err(|e| format!("failed to create models dir: {e}"))?;
+            fs::create_dir_all(&qwen_dir)
+                .map_err(|e| format!("failed to create qwen dir: {e}"))?;
 
-            let model_incomplete = custom_model.is_none()
-                && model_path
+            let unified_incomplete = custom_unified.is_none()
+                && unified_path
                     .metadata()
-                    .map(|m| m.len() != SD_MODEL_EXPECTED_BYTES)
+                    .map(|m| m.len() != UNIFIED_MODEL_EXPECTED_BYTES)
                     .unwrap_or(true);
-            if model_incomplete {
-                status_cb("Downloading sd-turbo GGUF to ./models/ (first run)...".to_string());
+            if unified_incomplete {
+                status_cb(
+                    "Downloading Unified-LDM 512 weights to ./models/ (first run)...".to_string(),
+                );
                 download_file(
-                    SD_MODEL_URL,
-                    &model_path,
-                    "sd-turbo GGUF",
+                    UNIFIED_MODEL_URL,
+                    &unified_path,
+                    "Unified-LDM 512",
                     &status_cb,
                     &stop_flag,
                 )?;
             }
 
-            let taesd_incomplete = custom_taesd.is_none()
-                && taesd_path
+            let qwen_model_incomplete = custom_qwen_dir.is_none()
+                && qwen_model_path
                     .metadata()
-                    .map(|m| m.len() != TAESD_MODEL_EXPECTED_BYTES)
+                    .map(|m| m.len() != QWEN_MODEL_EXPECTED_BYTES)
                     .unwrap_or(true);
-            if taesd_incomplete {
-                status_cb("Downloading tiny VAE (taesd) to ./models/...".to_string());
+            if qwen_model_incomplete {
+                status_cb(
+                    "Downloading Qwen3-0.6B text encoder to ./models/ (first run)...".to_string(),
+                );
                 download_file(
-                    TAESD_MODEL_URL,
-                    &taesd_path,
-                    "taesd",
+                    QWEN_MODEL_URL,
+                    &qwen_model_path,
+                    "Qwen3-0.6B",
                     &status_cb,
                     &stop_flag,
                 )?;
             }
 
-            let file_name = model_path
+            let qwen_tok_incomplete = custom_qwen_dir.is_none()
+                && qwen_tokenizer_path
+                    .metadata()
+                    .map(|m| m.len() != QWEN_TOKENIZER_EXPECTED_BYTES)
+                    .unwrap_or(true);
+            if qwen_tok_incomplete {
+                status_cb("Downloading Qwen3-0.6B tokenizer to ./models/...".to_string());
+                download_file(
+                    QWEN_TOKENIZER_URL,
+                    &qwen_tokenizer_path,
+                    "Qwen3 tokenizer",
+                    &status_cb,
+                    &stop_flag,
+                )?;
+            }
+
+            let file_name = unified_path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or(SD_MODEL_FILENAME);
-            status_cb(format!("Loading local model ({file_name})..."));
+                .unwrap_or(UNIFIED_MODEL_FILENAME);
+            status_cb(format!("Loading Unified-LDM ({file_name})..."));
 
-            let backend = SdCppBackend::load(&model_path, &taesd_path, threads)?;
-            let cancel_handle = backend.cancel_handle.clone();
-            let cancel_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || cancel_handle.cancel());
+            let backend = UnifiedBackend::load(
+                &unified_path,
+                &qwen_model_path,
+                &qwen_tokenizer_path,
+                steps,
+                cfg_scale,
+            )?;
+            let cancel_flag = Arc::clone(&backend.cancel);
+            let cancel_fn: Arc<dyn Fn() + Send + Sync> =
+                Arc::new(move || cancel_flag.store(true, Ordering::SeqCst));
             Ok((Box::new(backend) as Box<dyn InferenceBackend>, cancel_fn))
         })
     }
 
-    pub fn start_with_loader<L>(history_dir: PathBuf, threads: i32, loader: L) -> Self
+    pub fn start_with_loader<L>(history_dir: PathBuf, threads: usize, loader: L) -> Self
     where
         L: FnOnce(
                 Box<dyn Fn(String) + Send + Sync>,
@@ -218,9 +323,11 @@ impl BackgroundGenerator {
             + Send
             + 'static,
     {
+        let default_ready = format!("Model ready (Unified-LDM, {threads} threads)");
         let shared = Arc::new((
             Mutex::new(SharedState {
                 status: "Initializing model...".to_string(),
+                ready_label: default_ready,
                 model_loaded: false,
                 is_generating: false,
                 request_id: 0,
@@ -243,7 +350,6 @@ impl BackgroundGenerator {
         Self {
             shared,
             stop,
-            threads,
             worker: Some(worker),
         }
     }
@@ -283,7 +389,6 @@ impl BackgroundGenerator {
                     format!("Queued: '{}'...", truncate_prompt(cleaned, 24))
                 };
             }
-            // Cancel any in-flight generation for an older prompt so the new one starts right away.
             if st.is_generating {
                 st.cancel_fn.clone()
             } else {
@@ -306,7 +411,7 @@ impl BackgroundGenerator {
             st.requested = None;
             st.ready_puzzle = None;
             if st.model_loaded && !st.is_generating {
-                st.status = format!("Model ready (sd.cpp, {} threads)", self.threads);
+                st.status = st.ready_label.clone();
             }
             if st.is_generating {
                 st.cancel_fn.clone()
@@ -325,7 +430,7 @@ impl BackgroundGenerator {
         let mut st = lock.lock().unwrap();
         let ready = st.ready_puzzle.take();
         if ready.is_some() && !st.is_generating && st.requested.is_none() {
-            st.status = format!("Model ready (sd.cpp, {} threads)", self.threads);
+            st.status = st.ready_label.clone();
         }
         ready
     }
@@ -391,7 +496,7 @@ fn download_file(
 
     let res = (|| -> Result<(), String> {
         let response = ureq::get(url)
-            .set("User-Agent", "genSlide-rust/0.1")
+            .set("User-Agent", "genSlide-unified/0.1")
             .call()
             .map_err(|e| format!("download {label} failed: {e}"))?;
 
@@ -461,17 +566,12 @@ fn write_error_log(history_dir: &Path, headline: &str) {
     let log_dir = history_dir.parent().unwrap_or(history_dir);
     let log_path = log_dir.join("genslide.log");
     let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-    let dump = captured_log_dump();
     if let Ok(mut file) = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_path)
     {
-        let _ = writeln!(file, "=== [{ts}] {headline} ===");
-        if !dump.is_empty() {
-            let _ = writeln!(file, "{dump}");
-        }
-        let _ = writeln!(file);
+        let _ = writeln!(file, "=== [{ts}] {headline} ===\n");
     }
 }
 
@@ -479,7 +579,7 @@ fn worker_loop<L>(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     stop: Arc<AtomicBool>,
     history_dir: PathBuf,
-    threads: i32,
+    threads: usize,
     loader: L,
 ) where
     L: FnOnce(
@@ -494,11 +594,13 @@ fn worker_loop<L>(
 
     let backend = match loader(status_cb, Arc::clone(&stop)) {
         Ok((backend, cancel_fn)) => {
+            let ready_label = backend.ready_label(threads);
             let mut st = shared.0.lock().unwrap();
             st.model_loaded = true;
+            st.ready_label = ready_label.clone();
             st.cancel_fn = Some(cancel_fn);
             if st.requested.is_none() {
-                st.status = format!("Model ready (sd.cpp, {threads} threads)");
+                st.status = ready_label;
             }
             backend
         }
@@ -524,6 +626,7 @@ fn worker_loop<L>(
             }
             if let Some(req) = st.requested.take() {
                 let req_id = st.request_id;
+                backend.reset_cancel();
                 st.is_generating = true;
                 st.active_prompt = Some(req.prompt.clone());
                 st.status = if req.is_mystery {
@@ -546,9 +649,12 @@ fn worker_loop<L>(
         let prompt_short = truncate_prompt(&prompt, 20);
         let progress_cb: Box<dyn FnMut(i32, i32, f32) + Send> =
             Box::new(move |step, steps, _elapsed| {
-                // sd.cpp also emits tensor-loading progress (e.g. 686 tensors); keep UI clean.
-                let msg = if steps > 64 {
-                    "Loading model weights...".to_string()
+                let msg = if step == 0 {
+                    if is_mystery {
+                        "Encoding mystery prompt...".to_string()
+                    } else {
+                        format!("Encoding prompt: '{prompt_short}'...")
+                    }
                 } else if is_mystery {
                     format!("Generating mystery puzzle ({step}/{steps})...")
                 } else {
@@ -559,7 +665,13 @@ fn worker_loop<L>(
 
         match backend.generate(&prompt, progress_cb) {
             Ok(GenerateOutcome::Image(img)) => {
-                match save_puzzle_image(&history_dir, &prompt, &img) {
+                match save_puzzle_image(
+                    &history_dir,
+                    &prompt,
+                    &img,
+                    backend.steps(),
+                    backend.cfg_scale(),
+                ) {
                     Ok(out_path) => {
                         let elapsed = t0.elapsed().as_secs_f32();
                         let mut st = shared.0.lock().unwrap();
@@ -592,7 +704,7 @@ fn worker_loop<L>(
                 st.is_generating = false;
                 st.active_prompt = None;
                 if st.requested.is_none() && !stop.load(Ordering::SeqCst) {
-                    st.status = format!("Model ready (sd.cpp, {threads} threads)");
+                    st.status = st.ready_label.clone();
                 }
             }
             Err(err) => {
@@ -605,7 +717,6 @@ fn worker_loop<L>(
         }
     }
 
-    // Clear cancel hook before backend drops
     shared.0.lock().unwrap().cancel_fn = None;
     drop(backend);
 }
@@ -654,7 +765,7 @@ fn build_xmp_packet(prompt: &str) -> String {
             " xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\n",
             "      <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{p}</rdf:li></rdf:Alt></dc:title>\n",
             "      <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{p}</rdf:li></rdf:Alt></dc:description>\n",
-            "      <xmp:CreatorTool>genSlide (stable-diffusion.cpp)</xmp:CreatorTool>\n",
+            "      <xmp:CreatorTool>genSlide (Unified-LDM / Candle)</xmp:CreatorTool>\n",
             "    </rdf:Description>\n",
             "  </rdf:RDF>\n",
             "</x:xmpmeta>\n",
@@ -664,7 +775,13 @@ fn build_xmp_packet(prompt: &str) -> String {
     )
 }
 
-fn save_puzzle_image(history_dir: &Path, prompt: &str, img: &RgbImage) -> Result<PathBuf, String> {
+fn save_puzzle_image(
+    history_dir: &Path,
+    prompt: &str,
+    img: &RgbImage,
+    steps: u32,
+    cfg_scale: f64,
+) -> Result<PathBuf, String> {
     fs::create_dir_all(history_dir).map_err(|e| format!("mkdir history failed: {e}"))?;
     let ts = Local::now().format("%Y%m%d_%H%M%S");
     let out_path = history_dir.join(format!("{ts}_{}.png", slugify(prompt, 32)));
@@ -678,7 +795,7 @@ fn save_puzzle_image(history_dir: &Path, prompt: &str, img: &RgbImage) -> Result
     encoder.set_depth(png::BitDepth::Eight);
 
     let parameters = format!(
-        "{prompt}\nSteps: {NUM_STEPS}, Sampler: {SAMPLE_METHOD}, CFG scale: {CFG_SCALE:.1}, Size: {}x{}, Model: {SD_MODEL_FILENAME}",
+        "{prompt}\nSteps: {steps}, Sampler: {SAMPLE_METHOD}, CFG scale: {cfg_scale:.1}, Size: {}x{}, Model: {UNIFIED_MODEL_FILENAME} + Qwen3-0.6B",
         img.width(),
         img.height()
     );
@@ -686,7 +803,7 @@ fn save_puzzle_image(history_dir: &Path, prompt: &str, img: &RgbImage) -> Result
     add_png_text(&mut encoder, "parameters", &parameters)?;
     add_png_text(&mut encoder, "Description", prompt)?;
     add_png_text(&mut encoder, "Comment", prompt)?;
-    add_png_text(&mut encoder, "Software", "genSlide (stable-diffusion.cpp)")?;
+    add_png_text(&mut encoder, "Software", "genSlide (Unified-LDM / Candle)")?;
     encoder
         .add_itxt_chunk("XML:com.adobe.xmp".to_string(), build_xmp_packet(prompt))
         .map_err(|e| format!("failed to add PNG XMP metadata: {e}"))?;
@@ -707,6 +824,7 @@ fn save_puzzle_image(history_dir: &Path, prompt: &str, img: &RgbImage) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::puzzle::BOARD_SIZE;
 
     struct MockBackend {
         started: Arc<AtomicBool>,
@@ -730,6 +848,7 @@ mod tests {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
+            on_progress(0, 2, 0.0);
             on_progress(1, 2, 0.1);
             on_progress(2, 2, 0.2);
             Ok(GenerateOutcome::Image(RgbImage::new(
@@ -769,19 +888,16 @@ mod tests {
             Ok((Box::new(backend) as Box<dyn InferenceBackend>, cancel_fn))
         });
 
-        // Wait for model init
         let deadline = Instant::now() + Duration::from_secs(3);
         while gen.is_initializing() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
 
-        // Must stay idle until requested
         thread::sleep(Duration::from_millis(80));
         assert!(!gen.is_busy());
         assert!(!gen.has_ready());
         assert!(calls.lock().unwrap().is_empty());
 
-        // Request custom prompt 1
         gen.request("first prompt", true, false);
         let deadline = Instant::now() + Duration::from_secs(3);
         while !started.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -790,7 +906,6 @@ mod tests {
         assert!(started.load(Ordering::SeqCst));
         assert!(gen.is_busy());
 
-        // Supersede with secret mystery prompt -> cancels prompt 1 immediately and masks status
         let secret = "clockwork owl surfing a giant wave, pixel art";
         gen.request(secret, true, true);
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -838,14 +953,13 @@ mod tests {
             "brass fox & owl <moonlit>, oil painting",
             "glowing café fox — moonlit ✨",
         ] {
-            let path = save_puzzle_image(&tmp, prompt, &img).expect("save PNG with metadata");
+            let path = save_puzzle_image(&tmp, prompt, &img, 25, 6.0)
+                .expect("save PNG with metadata");
 
-            // Confirm standard image decoding still works and pixels match.
             let decoded_img = image::open(&path).expect("open saved PNG").to_rgb8();
             assert_eq!(decoded_img.dimensions(), (16, 16));
             assert_eq!(decoded_img.get_pixel(0, 0).0, [12, 34, 56]);
 
-            // Confirm PNG text and XMP metadata chunks contain the exact prompt.
             let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&path).unwrap()));
             let reader = decoder.read_info().expect("read PNG info");
             let info = reader.info();
@@ -865,7 +979,7 @@ mod tests {
             assert_eq!(kv.get("Comment").map(String::as_str), Some(prompt));
             assert!(
                 kv.get("parameters")
-                    .is_some_and(|p| p.starts_with(prompt) && p.contains("Steps: 2")),
+                    .is_some_and(|p| p.starts_with(prompt) && p.contains("Steps: 25")),
                 "parameters chunk missing or malformed: {:?}",
                 kv.get("parameters")
             );
